@@ -16,7 +16,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '../.env'))
 URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 AUTH = (os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "password")) # Use generic default password, recommend user changes this.
 
-DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../data'))
+DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../sap-o2c-data'))
 
 def load_jsonl(file_path):
     data = []
@@ -62,6 +62,10 @@ def main():
                 session.run(constraint)
             except Exception as e:
                 print(f"Constraint creation error (might already exist): {e}")
+
+    print("Clearing old dummy data...")
+    with driver.session() as session:
+        session.run("MATCH (n) DETACH DELETE n")
 
     # The order is important for node merging and relationships
     ingestion_steps = [

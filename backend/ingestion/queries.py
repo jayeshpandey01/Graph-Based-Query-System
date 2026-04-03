@@ -17,8 +17,9 @@ CREATE_CONSTRAINTS = [
 ]
 
 CREATE_VECTOR_INDEXES = [
-    "CREATE VECTOR INDEX product_description_vector IF NOT EXISTS FOR (p:Product) ON (p.embedding) OPTIONS {indexConfig: {`vector.dimensions`: 3072, `vector.similarity_function`: 'cosine'}}",
-    "CREATE VECTOR INDEX customer_name_vector IF NOT EXISTS FOR (c:Customer) ON (c.embedding) OPTIONS {indexConfig: {`vector.dimensions`: 3072, `vector.similarity_function`: 'cosine'}}"
+    "CREATE VECTOR INDEX product_description_vector IF NOT EXISTS FOR (p:Product) ON (p.embedding) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}",
+    "CREATE VECTOR INDEX customer_name_vector IF NOT EXISTS FOR (c:Customer) ON (c.embedding) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}",
+    "CREATE VECTOR INDEX customer_category_vector IF NOT EXISTS FOR (c:Customer) ON (c.category_embedding) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}"
 ]
 
 MERGE_CUSTOMER = """
@@ -260,6 +261,12 @@ UPDATE_CUSTOMER_EMBEDDING = """
 UNWIND $batch AS row
 MATCH (c:Customer {id: row.id})
 CALL db.create.setNodeVectorProperty(c, 'embedding', row.embedding)
+"""
+
+UPDATE_CUSTOMER_CATEGORY_EMBEDDING = """
+UNWIND $batch AS row
+MATCH (c:Customer {id: row.id})
+CALL db.create.setNodeVectorProperty(c, 'category_embedding', row.embedding)
 """
 
 VECTOR_QUERY_PRODUCT = """
