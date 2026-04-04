@@ -16,15 +16,20 @@ class GraphState(TypedDict, total=False):
     cypher_query: Optional[str]
     query_results: Optional[List[dict]]
     table_data: Optional[List[dict]]  # Flattened table rows for UI and LLM grounding
+    table_columns: Optional[List[str]]
     final_response: Optional[str]
     error: Optional[str]
     retry_count: Optional[int]
-    discovered_entities: Optional[List[dict]] # New: List of {id, label} pairs
+    discovered_entities: Optional[List[dict]] # List of {id, label} pairs
+    history: Optional[List[dict]] # For multi-turn chat support
+    reasoning_trace: Optional[str] # Chain of thought context
 
 # Initialize Local Ollama model with retries
 llm = ChatOllama(
-    model="phi3:mini",
-    temperature=0
+    model="deepseek-r1:1.5b",
+    temperature=0,
+    timeout=60, # Increase timeout for local Ollama
+    num_ctx=4096
 )
 
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -70,7 +75,7 @@ Relationships:
 
 Important Rules:
 1. IDs are strings (e.g. '740506').
-2. SalesOrder does NOT have a 'status' property. Use 'overallDeliveryStatus' instead.
+2. SalesOrder does NOT have a 'status' property. Use 'overallDeliveryStatus' instead ('A' means Open/Not Processed, 'C' means Completed/Closed).
 3. If a user asks for 'orders for customer X', search (Customer {id: 'X'})-[:PLACED]->(o:SalesOrder).
 4. Address properties (streetName, cityName, country) are ONLY on the Address node. To find a Plant's address, you MUST join: (p:Plant)-[:HAS_ADDRESS]->(a:Address).
 5. Relationships are typed. Use upper case (e.g., :PLACED, :HAS_ITEM).
@@ -104,19 +109,23 @@ def discover_entities(state: GraphState) -> GraphState:
     
     discovered = []
     
-    # NLP / Vector Search for better understanding
-    def get_embedding(text, model="phi3:mini"):
+    # Use the configured embedding model from env
+    def get_embedding(text, model=os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")):
         try:
-            url = os.getenv("OLLAMA_URL", "http://localhost:11434/api/embeddings")
-            response = requests.post(url, json={"model": model, "prompt": text}, timeout=5)
+            url = f"{os.getenv('OLLAMA_URL', 'http://localhost:11434').rstrip('/')}/api/embeddings"
+            # Nomic models prefer prefixes
+            prefix = "search_query: " if "nomic" in model.lower() else ""
+            response = requests.post(url, json={"model": model, "prompt": prefix + text}, timeout=15)
+            response.raise_for_status()
             return response.json().get("embedding")
-        except:
+        except Exception as e:
+            print(f"Embedding error: {e}")
             return None
 
     try:
         driver = GraphDatabase.driver(NEO4J_URI, auth=NEO4J_AUTH)
         with driver.session() as session:
-            # 1. Exact ID Search (Regex based)
+            # 1. Exact ID Search (Highest Priority)
             for pid in potential_ids:
                 result = session.run(
                     "MATCH (n) WHERE n.id = $id RETURN labels(n) as labels, n.id as id LIMIT 1",
@@ -126,25 +135,42 @@ def discover_entities(state: GraphState) -> GraphState:
                 if record:
                     discovered.append({"id": record["id"], "labels": record["labels"]})
             
-            # 2. Semantic Search (NLP/Vector fallback if no IDs found or for context)
-            if not discovered or len(potential_ids) == 0:
-                query_vector = get_embedding(question)
-                if query_vector:
-                    # Search Products
-                    product_results = session.run(
-                        "CALL db.index.vector.queryNodes('product_description_vector', 3, $query_vector) YIELD node, score RETURN node.id as id, labels(node) as labels",
-                        query_vector=query_vector
-                    )
-                    for res in product_results:
-                        discovered.append({"id": res["id"], "labels": res["labels"], "semantic": True})
+            # 2. Vector-Less Fuzzy Match (Neo4j Full-Text Search fallback)
+            # This implements "fuzzy" matching for descriptions and categories WITHOUT vectors.
+            if not discovered or len(discovered) == 0:
+                print(f"No exact IDs found. Performing Vector-less Fuzzy Search for: '{question}'")
+                import re
+                clean_q = re.sub(r'[^\w\s]', '', question)
+                # Filter out stop words and keep keywords for fuzzy search
+                stopwords = {'what', 'is', 'the', 'status', 'of', 'show', 'me', 'which', 'who', 'ordered', 'for', 'are', 'did', 'having', 'with'}
+                keywords = [k for k in clean_q.split() if k.lower() not in stopwords and len(k) >= 3]
+                
+                if keywords:
+                    # attach Lucene ~ fuzzy operator (e.g. "almond~") to each keyword
+                    fuzzy_query = " ".join([f"{k}~" for k in keywords])
                     
-                    # Search Customers
-                    customer_results = session.run(
-                        "CALL db.index.vector.queryNodes('customer_name_vector', 2, $query_vector) YIELD node, score RETURN node.id as id, labels(node) as labels",
-                        query_vector=query_vector
-                    )
-                    for res in customer_results:
-                        discovered.append({"id": res["id"], "labels": res["labels"], "semantic": True})
+                    try:
+                        # Search Product Descriptions Fuzzy
+                        product_results = session.run("""
+                            CALL db.index.fulltext.queryNodes('product_fts', $fuzzy_query) 
+                            YIELD node, score 
+                            WHERE score > 0.1 
+                            RETURN node.id as id, labels(node) as labels, node.description as desc LIMIT 3
+                        """, fuzzy_query=fuzzy_query)
+                        for r in product_results:
+                            discovered.append({"id": r["id"], "labels": r["labels"], "semantic": f"FTS Fuzz Product: {r['desc']}"})
+                            
+                        # Search Customer Categories Fuzzy
+                        customer_results = session.run("""
+                            CALL db.index.fulltext.queryNodes('customer_fts', $fuzzy_query) 
+                            YIELD node, score 
+                            WHERE score > 0.1 
+                            RETURN node.id as id, labels(node) as labels, node.category as cat LIMIT 3
+                        """, fuzzy_query=fuzzy_query)
+                        for r in customer_results:
+                            discovered.append({"id": r["id"], "labels": r["labels"], "semantic": f"FTS Fuzz Category: {r['cat']}"})
+                    except Exception as e:
+                        print(f"FTS Fuzzy search failed: {e}")
 
         driver.close()
     except Exception as e:
@@ -156,38 +182,50 @@ def discover_entities(state: GraphState) -> GraphState:
 # ── Deterministic query templates for common patterns ────────────────────
 # Avoids LLM entirely for well-known query shapes, preventing hallucination.
 QUERY_TEMPLATES = [
-    # Summary of an order
-    (r"summary.*order\s+(\d+)|order\s+(\d+).*summary",
+    # Summary of an order (Flexible regex for typos)
+    (r"sum.*?\s+.*?or.*?\s+(\d+)|or.*?\s+(\d+).*sum.*?",
      lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(1) or m.group(2)}'}}) "
                f"OPTIONAL MATCH (o)-[r1:HAS_ITEM]->(i:SalesOrderItem) "
                f"OPTIONAL MATCH (i)-[r2:IS_PRODUCT]->(p:Product) "
                f"RETURN o, r1, i, r2, p"),
     # Items in order
-    (r"items?\s+in\s+order\s+(\d+)|order\s+(\d+).*items?",
+    (r"it.*?\s+in\s+.*?or.*?\s+(\d+)|or.*?\s+(\d+).*it.*?",
      lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(1) or m.group(2)}'}}) "
                f"-[r:HAS_ITEM]->(i:SalesOrderItem) RETURN o, r, i"),
     # Orders for customer
-    (r"orders?\s+(for|of|by)\s+(customer\s+)?(\d+)",
-     lambda m: f"MATCH (c:Customer {{id: '{m.group(3)}'}}) "
+    (r"ord.*?\s+(?:for|of|by)\s+(?:cust.*?\s+)?(\d+)",
+     lambda m: f"MATCH (c:Customer {{id: '{m.group(1)}'}}) "
                f"-[r:PLACED]->(o:SalesOrder) RETURN c, r, o"),
     # Delivery status of order
-    (r"(delivery\s+status|status).*order\s+(\d+)|order\s+(\d+).*(delivery\s+status|status)",
-     lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(2) or m.group(3)}'}}) "
+    (r"(?:del.*?\s+stat.*?|stat.*?)\s+.*?or.*?\s+(\d+)|or.*?\s+(\d+).*?(?:del.*?\s+stat.*?|stat.*?)",
+     lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(1) or m.group(2)}'}}) "
                f"RETURN o, o.overallDeliveryStatus"),
     # Plant address
-    (r"address.*plant\s+(\d+)|plant\s+(\d+).*address",
+    (r"addr.*?\s+.*?plant.*?\s+(\d+)|plant.*?\s+(\d+).*?addr.*?",
      lambda m: f"MATCH (p:Plant {{id: '{m.group(1) or m.group(2)}'}}) "
                f"-[r:HAS_ADDRESS]->(a:Address) RETURN p, r, a"),
     # Customer address
-    (r"address.*customer\s+(\d+)|customer\s+(\d+).*address",
+    (r"addr.*?\s+.*?cust.*?\s+(\d+)|cust.*?\s+(\d+).*?addr.*?",
      lambda m: f"MATCH (c:Customer {{id: '{m.group(1) or m.group(2)}'}}) "
                f"-[r:HAS_ADDRESS]->(a:Address) RETURN c, r, a"),
     # Billing / invoice for order
-    (r"(billing|invoice).*order\s+(\d+)|order\s+(\d+).*(billing|invoice)",
-     lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(2) or m.group(3)}'}}) "
+    (r"(?:bill.*?|inv.*?)\s+.*?or.*?\s+(\d+)|or.*?\s+(\d+).*?(?:bill.*?|inv.*?)",
+     lambda m: f"MATCH (o:SalesOrder {{id: '{m.group(1) or m.group(2)}'}}) "
                f"-[r1:HAS_ITEM]->(i:SalesOrderItem)<-[r2:FULFILLS]-(di:OutboundDeliveryItem) "
                f"<-[r3:BILLS_FOR]-(bi:BillingDocumentItem)<-[r4:HAS_ITEM]-(b:BillingDocument) "
                f"RETURN o, r1, i, r2, di, r3, bi, r4, b"),
+    # Orders shipped from plant in delivery status
+    (r"ord.*?\s+.*?shipped.*?\s+.*?plant.*?\s+(\d+).*?in\s+'?([a-zA-Z]+)'?\s+deliv.*?\s+stat.*?",
+     lambda m: f"MATCH (o:SalesOrder {{overallDeliveryStatus: '{'A' if m.group(2).lower() == 'open' else 'C' if m.group(2).lower() in ['closed', 'completed', 'c'] else m.group(2).title()}'}})-[r1:HAS_ITEM]->(i:SalesOrderItem)-[r2:SHIPPED_FROM]->(p:Plant {{id: '{m.group(1)}'}}) RETURN o, r1, i, r2, p LIMIT 50"),
+    # Items in delivery
+    (r"(?:it.*?\s+.*?del.*?\s+(\d+))|(?:del.*?\s+(\d+).*?it.*?)",
+     lambda m: f"MATCH (d:OutboundDelivery {{id: '{m.group(1) or m.group(2)}'}}) "
+               f"-[r1:HAS_ITEM]->(di:OutboundDeliveryItem) "
+               f"-[r2:FULFILLS]->(si:SalesOrderItem) "
+               f"RETURN d, r1, di, r2, si"),
+    # Customers ordered specific product (Advanced FTS search)
+    (r"(?:who|which|what|show|list)?\s*(?:cust.*?|user.*?)\s+(?:who\s+|that\s+)?order.*?\s+(?:the\s+)?(.*)$",
+     lambda m: "CALL db.index.fulltext.queryNodes('product_fts', '" + " ".join([f"{k}~" for k in __import__('re').sub(r'[^\w\s]', '', m.group(1)).split() if len(k) > 3]) + "') YIELD node AS p WITH p MATCH (c:Customer)-[r1:PLACED]->(o:SalesOrder)-[r2:HAS_ITEM]->(i:SalesOrderItem)-[r3:IS_PRODUCT]->(p) RETURN c, r1, o, r2, i, r3, p LIMIT 50"),
 ]
 
 def try_template_match(question: str):
@@ -226,38 +264,23 @@ def generate_cypher(state: GraphState) -> GraphState:
     prompt = PromptTemplate(
         input_variables=["schema", "entities", "question", "repair_context"],
         template=(
-            "TASK: Generate ONE simple Neo4j Cypher query to answer the question.\n"
-            "STRICT RULES:\n"
-            "1. Output ONLY the Cypher query. NO explanation, NO markdown, NO extra text.\n"
-            "2. Start with MATCH. End after the first RETURN clause. ONE query only.\n"
-            "3. Keep it SIMPLE: at most 3 MATCH clauses. Do NOT use EXISTS, COLLECT, SIZE, or subqueries.\n"
-            "4. NEVER use unbounded paths like -[*]-. Do NOT use variable-length paths at all.\n"
-            "5. Use exact relationship types from schema (e.g. :PLACED, :HAS_ITEM).\n"
-            "6. CRITICAL: Use the Node Labels from 'Entities found'. If '740506' is a SalesOrder, do NOT treat it as Customer.\n"
-            "7. Always RETURN the node variables AND any relationships between them (e.g. MATCH (o)-[r]->(i) RETURN o, r, i) so the graph can render the complete path.\n"
-            "8. IDs are strings. Use exact IDs if provided (e.g. {{id: '740506'}}).\n"
-            "9. If the question is already a Cypher query, ensure you refine it to return both nodes and relationships for visualization.\n\n"
-            "Schema:\n{schema}\n\n"
-            "Entities found in question: {entities}\n\n"
-            "Examples (follow these EXACTLY as templates):\n"
-            "Q: Give me a summary of order 740506\n"
-            "A: MATCH (o:SalesOrder {{id: '740506'}}) OPTIONAL MATCH (o)-[r:HAS_ITEM]->(i:SalesOrderItem) RETURN o, r, i\n\n"
-            "Q: Show orders for customer 310000108\n"
-            "A: MATCH (c:Customer {{id: '310000108'}})-[r:PLACED]->(o:SalesOrder) RETURN c, r, o\n\n"
-            "Q: What items are in order 740506?\n"
-            "A: MATCH (o:SalesOrder {{id: '740506'}})-[r:HAS_ITEM]->(i:SalesOrderItem) RETURN o, r, i\n\n"
-            "Q: What is the delivery status of order 740506?\n"
-            "A: MATCH (o:SalesOrder {{id: '740506'}}) RETURN o, o.overallDeliveryStatus\n\n"
-            "Q: Which plant is order 740506 shipping from?\n"
-            "A: MATCH (o:SalesOrder {{id: '740506'}})-[r1:HAS_ITEM]->(oi:SalesOrderItem)-[r2:SHIPPED_FROM]->(p:Plant) RETURN o, r1, oi, r2, p\n\n"
-            "Q: What is the city and street for plant 1920?\n"
-            "A: MATCH (p:Plant {{id: '1920'}})-[r:HAS_ADDRESS]->(a:Address) RETURN p, r, a, a.cityName, a.streetName\n\n"
-            "Q: Find the address of customer 310000108.\n"
-            "A: MATCH (c:Customer {{id: '310000108'}})-[r:HAS_ADDRESS]->(a:Address) RETURN c, r, a\n\n"
-            "Q: Show billing documents for order 740506\n"
-            "A: MATCH (o:SalesOrder {{id: '740506'}})-[r1:HAS_ITEM]->(i:SalesOrderItem)<-[r2:FULFILLS]-(di:OutboundDeliveryItem)<-[r3:BILLS_FOR]-(bi:BillingDocumentItem)<-[r4:HAS_ITEM]-(b:BillingDocument) RETURN o, r1, i, r2, di, r3, bi, r4, b\n\n"
+            "You are a strict Cypher query generator for a Neo4j database.\n"
+            "SCHEMA CONTEXT:\n{schema}\n\n"
+            "DISCOVERED ENTITIES:\n{entities}\n\n"
+            "RULES:\n"
+            "1. Output ONLY 'Reasoning: <text>' and 'Cypher: <query>'.\n"
+            "2. DO NOT explain the query outside the Reasoning block.\n"
+            "3. Use toLower() for contains searches: WHERE toLower(p.description) CONTAINS toLower('term')\n"
+            "4. NEVER output markdown symbols (```).\n"
+            "5. NO hallucinated Cypher syntax (no regex patterns or CALL? blocks).\n\n"
+            "LAWS OF NAVIGATION:\n"
+            "- To find why an order isn't delivered: MATCH (o:SalesOrder)-[:HAS_ITEM]->(i:SalesOrderItem)<-[:FULFILLS]-(di:OutboundDeliveryItem)\n"
+            "- To find what a customer bought: MATCH (c:Customer)-[:PLACED]->(o:SalesOrder)-[:HAS_ITEM]->(i:SalesOrderItem)-[:IS_PRODUCT]->(p:Product)\n"
+            "- To find where a product is stored: MATCH (p:Product)-[:STORED_AT]->(s:StorageLocation)-[:BELONGS_TO]->(pl:Plant)\n\n"
             "Question: {question}{repair_context}\n"
-            "Cypher Query (one query, start with MATCH, end after RETURN):"
+            "Response:\n"
+            "Reasoning: <step-by-step navigation>\n"
+            "Cypher: MATCH ... RETURN ..."
         )
     )
     chain = prompt | llm
@@ -272,36 +295,52 @@ def generate_cypher(state: GraphState) -> GraphState:
         "repair_context": repair_context,
         "entities": entities_str
     })
-    raw_content = res.content.strip().replace("```cypher", "").replace("```", "").strip()
     
-    # 1B Model Protection: Extract exactly one query by cutting off the generation after the first RETURN line
-    valid_lines = []
-    has_started = False
-    for line in raw_content.split("\n"):
-        line_s = line.strip()
-        if not line_s:
-            continue
-        if line_s.upper().startswith("MATCH"):
-            has_started = True
-        if has_started:
-            valid_lines.append(line_s)
-            if "RETURN " in line_s.upper():
-                break
+    # Clean up reasoning and cypher blocks
+    raw_content = res.content.strip()
+    reasoning_trace = ""
+    cypher = ""
     
-    cypher = " ".join(valid_lines).strip()
+    if "Cypher:" in raw_content:
+        # Split by the last occurrence of Cypher: to avoid matches in reasoning
+        parts = raw_content.rsplit("Cypher:", 1)
+        reasoning_trace = parts[0].replace("Reasoning:", "").strip()
+        cypher = parts[1].strip()
+    else:
+        # Fallback if model missed the prefix
+        cypher = raw_content
+
+    # ── Advanced Sanitizer for 1.5B Hallucinations ──
+    # 1. Strip common reasoning sentences if they leaked into the query
+    cypher = cypher.split("Finally,")[0].split("This will help")[0].split("**")[0].strip()
+    
+    # 2. Fix common relationship hallucinations
+    cypher = cypher.replace("IS.Product", "IS_PRODUCT")
+    cypher = cypher.replace("IS.PRODUCT", "IS_PRODUCT")
+    
+    # 3. Extract only the valid Cypher block if it's surrounded by text
+    import re
+    match = re.search(r"(?is)(MATCH\b.*?\bRETURN\b.*?(?:(?=\n)|(?=\.)|$))", cypher)
+    if match:
+        cypher = match.group(1).strip()
+
+    
+    # 1B Model Protection: If cypher is still messy, try one last strict extraction
     if not cypher.upper().startswith("MATCH"):
-        cypher = raw_content # fallback if parser failed completely
+        match_return = re.search(r"(?is)(MATCH\b.*?\bRETURN\b.*?(?:(?=\n)|(?=\.)|(?= is )|$))", raw_content)
+        if match_return:
+            cypher = match_return.group(1).strip()
     
     # Clean up any trailing semicolon
     if cypher.endswith(";"):
         cypher = cypher[:-1]
         
-    return {"cypher_query": cypher, "error": None, "retry_count": current_retries + 1}
+    return {"cypher_query": cypher, "error": None, "retry_count": current_retries + 1, "reasoning_trace": reasoning_trace}
 
 
 def validate_cypher(state: GraphState) -> GraphState:
     query = state.get("cypher_query", "").upper()
-    unsafe_keywords = ["DELETE", "DETACH", "REMOVE", "SET", "MERGE", "CREATE", "DROP", "CALL"]
+    unsafe_keywords = ["DELETE", "DETACH", "REMOVE", "SET", "MERGE", "CREATE", "DROP"]
     
     for kw in unsafe_keywords:
         if f" {kw} " in f" {query} " or query.startswith(kw):
@@ -389,7 +428,7 @@ def build_table_from_results(results: List[dict]):
                     label = value["labels"][0] if value.get("labels") else key
                     props = value.get("properties", {})
                     for prop_k, prop_v in props.items():
-                        col_name = f"{label}.{prop_k}"
+                        col_name = f"{label}_{prop_k}" # Use underscore for clarity
                         row[col_name] = prop_v
                         if col_name not in columns_set:
                             columns_set.append(col_name)
@@ -398,7 +437,7 @@ def build_table_from_results(results: List[dict]):
                     for node in value.get("nodes", []):
                         label = node["labels"][0] if node.get("labels") else "Node"
                         for prop_k, prop_v in node.get("properties", {}).items():
-                            col_name = f"{label}.{prop_k}"
+                            col_name = f"{label}_{prop_k}"
                             row[col_name] = prop_v
                             if col_name not in columns_set:
                                 columns_set.append(col_name)
@@ -421,63 +460,77 @@ def build_table_from_results(results: List[dict]):
     return rows, columns_set
 
 
+def extract_table(state: GraphState) -> GraphState:
+    """Explicit node for flattening results into a browser-ready table."""
+    results = state.get("query_results")
+    if not results:
+        return {"table_data": [], "table_columns": []}
+        
+    table_rows, table_columns = build_table_from_results(results)
+    return {"table_data": table_rows, "table_columns": table_columns}
+
+
 def generate_response(state: GraphState) -> GraphState:
     import time
-    time.sleep(1) # Small delay to avoid hitting 429 between nodes
+    time.sleep(0.5) 
     question = state.get("question", "")
     intent = state.get("intent")
     error = state.get("error")
-    results = state.get("query_results")
+    table_rows = state.get("table_data", [])
+    table_columns = state.get("table_columns", [])
 
     if intent == 'unsafe':
-        return {"final_response": "I'm sorry, I cannot perform unsafe data modifications or deletions.", "table_data": []}
+        return {"final_response": "I'm sorry, I cannot perform unsafe data modifications or deletions."}
     if intent == 'general':
-        return {"final_response": "I can only assist with queries related to the Order-to-Cash business graph domain.", "table_data": []}
+        return {"final_response": "I can only assist with queries related to the Order-to-Cash business graph domain."}
 
-    if not results or len(results) == 0:
-        return {"final_response": "No matching records found.", "table_data": []}
-
-    # --- Step 1: Build validated table from raw Neo4j results ---
-    table_rows, table_columns = build_table_from_results(results)
+    if error and not table_rows:
+        return {"final_response": f"I couldn't retrieve that data. Error: {error}"}
 
     if not table_rows:
-        return {"final_response": "No matching records found.", "table_data": []}
+        return {"final_response": "No matching records found."}
 
     # --- Step 2: Format table as text for the LLM prompt ---
     header = " | ".join(table_columns)
     separator = "-" * len(header)
     data_lines = []
-    for row in table_rows[:30]:  # Cap at 30 rows to stay within token limits
+    for row in table_rows[:5]:  # Cap to strictly avoid local Ollama 500 context crashes
         line = " | ".join(str(row.get(col, "")) for col in table_columns)
         data_lines.append(line)
     table_text = f"{header}\n{separator}\n" + "\n".join(data_lines)
 
-    # --- Step 3: Strictly grounded prompt (RAG approach from deep-research-report) ---
-    prompt = PromptTemplate.from_template(
-        "You are answering a question about an Order-to-Cash business graph.\n"
-        "The ONLY source of truth is the verified data table below retrieved from the Neo4j database.\n"
-        "RULES:\n"
-        "- Answer SOLELY based on values in the table. Do NOT invent, assume, or add any information not present.\n"
-        "- Reference specific values (IDs, amounts, statuses) from the table in your answer.\n"
-        "- If the table is empty or has no relevant data, respond exactly: 'No matching records found.'\n"
-        "- Be concise and factual.\n\n"
-        "Verified Data Table:\n"
-        "{table_text}\n\n"
-        "User Question: {question}\n"
-        "Answer:"
+    prompt = PromptTemplate(
+        input_variables=["question", "table_text"],
+        template=(
+            "You are a helpful business assistant.\n"
+            "Your task is to provide a single, simple paragraph answering the question based ONLY on the data below.\n"
+            "If the table is empty, just say you couldn't find the data.\n\n"
+            "DATA:\n{table_text}\n\n"
+            "USER QUESTION: {question}\n\n"
+            "INSTRUCTIONS:\n"
+            "1. Write exactly ONE simple paragraph.\n"
+            "2. DO NOT use bullet points, lists, or headers (no ### headers).\n"
+            "3. Use plain English—keep it easy to read.\n"
+            "4. Use **Bold** for any specific IDs or amounts.\n\n"
+            "Response:"
+        )
     )
     chain = prompt | llm
     try:
         res = chain.invoke({"question": question, "table_text": table_text})
-        return {"final_response": res.content.strip(), "table_data": table_rows}
+        final_str = res.content.strip()
+            
+        reasoning = state.get("reasoning_trace")
+        if reasoning:
+            reasoning_block = f"🤖 **Agentic Root-to-Leaf Reasoning:**\n*{reasoning}*\n\n"
+            final_str = reasoning_block + final_str
+            
+        return {"final_response": final_str}
     except Exception as e:
-        if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-            count = len(table_rows)
-            return {
-                "final_response": f"Found {count} records. AI rate limit reached — see the table and graph for details.",
-                "table_data": table_rows
-            }
-        raise e
+        import traceback
+        err_msg = f"Error in LLM summary: {str(e)}\n{traceback.format_exc()}"
+        print(err_msg)
+        return {"final_response": f"Found {len(table_rows)} records, but summary failed. Trace: {str(e)[:100]}..."}
 
 
 def build_graph():
@@ -488,6 +541,7 @@ def build_graph():
     workflow.add_node("generate_cypher", generate_cypher)
     workflow.add_node("validate_cypher", validate_cypher)
     workflow.add_node("execute_cypher", execute_cypher)
+    workflow.add_node("extract_table", extract_table)
     workflow.add_node("generate_response", generate_response)
     
     workflow.set_entry_point("detect_intent")
@@ -511,11 +565,10 @@ def build_graph():
     workflow.add_edge("generate_cypher", "validate_cypher")
     
     def condition_after_execution(state: GraphState):
-        # If execution failed and we haven't retried yet, go back to generate_cypher
         error = state.get("error")
         if error and isinstance(error, str) and "syntax" in error.lower():
             return "generate_cypher" 
-        return "generate_response"
+        return "extract_table"
 
     def condition_on_validation(state: GraphState):
         if state.get("error"):
@@ -536,9 +589,10 @@ def build_graph():
         condition_after_execution,
         {
             "generate_cypher": "generate_cypher",
-            "generate_response": "generate_response"
+            "extract_table": "extract_table"
         }
     )
+    workflow.add_edge("extract_table", "generate_response")
     workflow.add_edge("generate_response", END)
     
     return workflow.compile()

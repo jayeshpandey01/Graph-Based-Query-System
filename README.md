@@ -53,7 +53,7 @@ python ingestion/seed_graph.py
 ```bash
 cd backend
 .\venv\Scripts\activate
-uvicorn main:app --reload
+uvicorn main:app --port 8000
 ```
 > Backend runs at `http://localhost:8000`.
 
